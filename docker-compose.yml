@@ -1,0 +1,196 @@
+services:
+
+  ### Zookeeper - Required by Kafka
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    networks:
+      - batch-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "echo", "ruok", "|", "nc", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ### Kafka - Message Broker for Data Ingestion
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    depends_on:
+      zookeeper:
+        condition: service_started
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    networks:
+      - batch-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "kafka:9092", "--list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  ### HDFS Namenode - Distributed Storage Master
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: namenode
+    ports:
+      - "9870:9870"
+      - "8020:8020"
+    environment:
+      CLUSTER_NAME: "batch-cluster"
+      CORE_CONF_fs_defaultFS: "hdfs://namenode:8020"
+      CORE_CONF_hadoop_http_staticuser_user: "root"
+      HDFS_CONF_dfs_replication: 1
+      HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check: "false"
+      HDFS_CONF_dfs_permissions_enabled: "false"
+    volumes:
+      - namenode_data:/hadoop/dfs/name
+    networks:
+      - batch-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9870"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  ### HDFS Datanode - Distributed Storage Worker
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode
+    depends_on:
+      namenode:
+        condition: service_started
+    environment:
+      CORE_CONF_fs_defaultFS: "hdfs://namenode:8020"
+      HDFS_CONF_dfs_replication: 1
+      HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check: "false"
+      HDFS_CONF_dfs_permissions_enabled: "false"
+    volumes:
+      - datanode_data:/hadoop/dfs/data
+    networks:
+      - batch-network
+    restart: unless-stopped
+
+  ### Spark Master - Batch Processing Coordinator
+  spark-master:
+    image: apache/spark:3.5.0-python3
+    container_name: spark-master
+    ports:
+      - "8081:8080"
+      - "7077:7077"
+    command: /opt/spark/sbin/start-master.sh
+    environment:
+      SPARK_MASTER_HOST: spark-master
+      SPARK_MASTER_PORT: 7077
+      SPARK_MASTER_WEBUI_PORT: 8080
+      SPARK_NO_DAEMONIZE: "true"
+    networks:
+      - batch-network
+    restart: unless-stopped
+
+  ### Spark Worker - Batch Processing Executor
+  spark-worker:
+    image: apache/spark:3.5.0-python3
+    container_name: spark-worker
+    depends_on:
+      - spark-master
+    command: /opt/spark/sbin/start-worker.sh spark://spark-master:7077
+    environment:
+      SPARK_WORKER_MEMORY: 2g
+      SPARK_WORKER_CORES: 2
+      SPARK_NO_DAEMONIZE: "true"
+    networks:
+      - batch-network
+    restart: unless-stopped
+
+  ### Kafka Producer - Data Ingestion Service
+  kafka-producer:
+    build:
+      context: ./kafka
+      dockerfile: Dockerfile
+    container_name: kafka-producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./data:/data
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: car-prices
+      DATA_FILE: /data/CarPrice_Assignment.csv
+    networks:
+      - batch-network
+    restart: "no"
+
+  ### Spark Processor - Batch Data Processing Service
+  spark-processor:
+    build:
+      context: ./spark
+      dockerfile: Dockerfile
+    container_name: spark-processor
+    depends_on:
+      kafka:
+        condition: service_healthy
+      namenode:
+        condition: service_started
+      datanode:
+        condition: service_started
+      spark-master:
+        condition: service_started
+      kafka-producer:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: car-prices
+      HDFS_URL: hdfs://namenode:8020
+      SPARK_MASTER_URL: spark://spark-master:7077
+    networks:
+      - batch-network
+    restart: "no"
+
+  ### Scheduler - Periodic Batch Trigger Service
+  scheduler:
+    build:
+      context: ./scheduler
+      dockerfile: Dockerfile
+    container_name: scheduler
+    depends_on:
+      - kafka
+      - spark-master
+      - namenode
+    volumes:
+      - //var/run/docker.sock:/var/run/docker.sock
+      - ./data:/data
+    environment:
+      COMPOSE_PROJECT_NAME: batch_processing
+    networks:
+      - batch-network
+    restart: unless-stopped
+
+networks:
+  batch-network:
+    driver: bridge
+    name: batch-network
+
+volumes:
+  namenode_data:
+  datanode_data:
